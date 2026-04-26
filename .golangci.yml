@@ -1,0 +1,28 @@
+run:
+  timeout: 5m
+  tests: true
+
+issues:
+  exclude-dirs:
+    - internal/registry/generated
+    - internal/protocol/generated
+  exclude-files:
+    - ".*_gen\\.go$"
+
+linters:
+  enable:
+    - errcheck
+    - gosimple
+    - govet
+    - ineffassign
+    - staticcheck
+    - unused
+    - misspell
+    - unconvert
+    - revive
+
+linters-settings:
+  revive:
+    rules:
+      - name: var-naming
+        arguments: [["ID", "URL", "JSON", "NBT", "TCP", "UUID", "AES", "RSA", "SHA"]]
