@@ -1,28 +1,50 @@
+version: "2"
 run:
-  timeout: 5m
   tests: true
-
-issues:
-  exclude-dirs:
-    - internal/registry/generated
-    - internal/protocol/generated
-  exclude-files:
-    - ".*_gen\\.go$"
-
 linters:
   enable:
-    - errcheck
-    - gosimple
-    - govet
-    - ineffassign
-    - staticcheck
-    - unused
+    - bodyclose
+    - errorlint
+    - fatcontext
+    - gochecknoinits
+    - loggercheck
     - misspell
-    - unconvert
-    - revive
-
-linters-settings:
-  revive:
-    rules:
-      - name: var-naming
-        arguments: [["ID", "URL", "JSON", "NBT", "TCP", "UUID", "AES", "RSA", "SHA"]]
+    - modernize
+    - nakedret
+    - nilerr
+    - unparam
+  settings:
+    revive:
+      rules:
+        - name: var-naming
+          arguments:
+            - - ID
+              - URL
+              - JSON
+              - NBT
+              - TCP
+              - UUID
+              - AES
+              - RSA
+              - SHA
+  exclusions:
+    generated: lax
+    presets:
+      - comments
+      - common-false-positives
+      - legacy
+      - std-error-handling
+    paths:
+      - .*_gen\.go$
+      - internal/registry/generated
+      - internal/protocol/generated
+      - third_party$
+      - builtin$
+      - examples$
+formatters:
+  exclusions:
+    generated: lax
+    paths:
+      - third_party$
+      - builtin$
+      - examples$
