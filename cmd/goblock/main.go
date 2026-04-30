@@ -18,8 +18,10 @@ import (
 	"github.com/dupuishugo80/goblock/internal/protocol/handshake"
 	"github.com/dupuishugo80/goblock/internal/protocol/login"
 	"github.com/dupuishugo80/goblock/internal/protocol/play"
+	playclient "github.com/dupuishugo80/goblock/internal/protocol/play/clientbound"
 	"github.com/dupuishugo80/goblock/internal/protocol/status"
 	"github.com/dupuishugo80/goblock/internal/server"
+	"github.com/dupuishugo80/goblock/internal/world"
 )
 
 const (
@@ -60,7 +62,11 @@ func main() {
 	}
 	authClient := auth.NewMojangAuthClient()
 
-	playService := play.New(server.EmptyAirChunk, server.DefaultKeepAliveInterval, server.DefaultKeepAliveTimeout)
+	chunkProvider, spawnConfig, worldCleanup := loadWorld()
+	defer worldCleanup()
+
+	playService := play.New(chunkProvider, server.DefaultKeepAliveInterval, server.DefaultKeepAliveTimeout)
+	playService.SetSpawnConfig(spawnConfig)
 	configurationService := configuration.New(config.Brand, playService.Begin)
 	loginService := login.New(keyPair, authClient, compressionThreshold, configurationService.Begin)
 
@@ -93,4 +99,52 @@ func main() {
 		os.Exit(1)
 	}
 	slog.Info("goodbye")
+}
+
+func loadWorld() (play.ChunkProvider, play.SpawnConfig, func()) {
+	worldDir := os.Getenv("GOBLOCK_WORLD")
+	if worldDir == "" {
+		worldDir = "world"
+	}
+
+	overworld, err := world.Open(worldDir)
+	if err != nil {
+		slog.Warn("no world loaded, using void spawn", "dir", worldDir, "err", err)
+		return server.EmptyAirChunk, play.DefaultSpawnConfig(), func() {}
+	}
+
+	chunkProvider := func(chunkX, chunkZ int32) playclient.MapChunk {
+		loadedChunk, loadErr := overworld.GetChunk(chunkX, chunkZ)
+		if loadErr != nil {
+			slog.Warn("chunk load failed, sending air", "x", chunkX, "z", chunkZ, "err", loadErr)
+			return server.EmptyAirChunk(chunkX, chunkZ)
+		}
+		if loadedChunk == nil {
+			return server.EmptyAirChunk(chunkX, chunkZ)
+		}
+		return world.ChunkToPacket(loadedChunk)
+	}
+
+	spawnBlockX := overworld.Level.SpawnX
+	spawnBlockZ := overworld.Level.SpawnZ
+	surfaceY := overworld.SurfaceY(spawnBlockX, spawnBlockZ)
+
+	slog.Info("spawn position computed",
+		"level_dat_y", overworld.Level.SpawnY,
+		"surface_y", surfaceY,
+	)
+
+	spawnConfig := play.SpawnConfig{
+		X:                  float64(spawnBlockX) + 0.5,
+		Y:                  float64(surfaceY),
+		Z:                  float64(spawnBlockZ) + 0.5,
+		ChunkRadius:        7,
+		ViewDistance:       8,
+		SimulationDistance: 8,
+		Gamemode:           playclient.Gamemode(overworld.Level.GameType),
+		IsFlat:             false,
+		IsHardcore:         overworld.Level.Hardcore,
+	}
+
+	return chunkProvider, spawnConfig, overworld.Close
 }

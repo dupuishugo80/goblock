@@ -6,6 +6,7 @@ package play
 
 import (
 	"fmt"
+	"math"
 	"sync"
 	"time"
 
@@ -25,8 +26,30 @@ const (
 	overworldDimensionName     = "minecraft:overworld"
 	initialTeleportID          = int32(1)
 	startWaitingForChunksEvent = uint8(13)
-	spawnAreaRadiusInChunks    = int32(1) // → 3×3 chunks loaded around 0,0
 )
+
+// SpawnConfig controls how the player enters the world.
+type SpawnConfig struct {
+	X, Y, Z            float64
+	ChunkRadius        int32
+	ViewDistance       int32
+	SimulationDistance int32
+	Gamemode           playclient.Gamemode
+	IsFlat             bool
+	IsHardcore         bool
+}
+
+// DefaultSpawnConfig matches the original void-spawn behaviour.
+func DefaultSpawnConfig() SpawnConfig {
+	return SpawnConfig{
+		X: 0.5, Y: 80.0, Z: 0.5,
+		ChunkRadius:        1,
+		ViewDistance:       defaultViewDistance,
+		SimulationDistance: defaultSimulationDistance,
+		Gamemode:           playclient.GamemodeCreative,
+		IsFlat:             true,
+	}
+}
 
 // ChunkProvider supplies the MapChunk packet for the given chunk grid
 // coordinates. It is called once per chunk during the initial batch.
@@ -42,6 +65,7 @@ const KeepAliveDisabled = time.Duration(0)
 // in a map keyed by the connection pointer.
 type Service struct {
 	chunkProvider     ChunkProvider
+	spawnConfig       SpawnConfig
 	keepAliveInterval time.Duration
 	keepAliveTimeout  time.Duration
 
@@ -61,10 +85,17 @@ type pendingPlay struct {
 func New(chunkProvider ChunkProvider, keepAliveInterval, keepAliveTimeout time.Duration) *Service {
 	return &Service{
 		chunkProvider:     chunkProvider,
+		spawnConfig:       DefaultSpawnConfig(),
 		keepAliveInterval: keepAliveInterval,
 		keepAliveTimeout:  keepAliveTimeout,
 		pending:           map[*network.Connection]*pendingPlay{},
 	}
+}
+
+// SetSpawnConfig overrides the default spawn parameters. Must be
+// called before any connection enters play state.
+func (service *Service) SetSpawnConfig(config SpawnConfig) {
+	service.spawnConfig = config
 }
 
 // Register installs the play-state serverbound handlers on
@@ -90,17 +121,18 @@ func (service *Service) Register(goblockServer *server.Server) {
 // StatePlay. Non-blocking — every packet is queued to the connection
 // write channel.
 func (service *Service) Begin(connection *network.Connection) {
+	spawn := service.spawnConfig
 	pending := &pendingPlay{teleportID: initialTeleportID}
 	service.setPending(connection, pending)
 	go service.watchForCleanup(connection)
 
 	loginPacket := playclient.Login{
 		EntityID:            defaultEntityID,
-		IsHardcore:          false,
+		IsHardcore:          spawn.IsHardcore,
 		WorldNames:          []string{overworldDimensionName},
 		MaxPlayers:          defaultMaxPlayers,
-		ViewDistance:        defaultViewDistance,
-		SimulationDistance:  defaultSimulationDistance,
+		ViewDistance:        spawn.ViewDistance,
+		SimulationDistance:  spawn.SimulationDistance,
 		ReducedDebugInfo:    false,
 		EnableRespawnScreen: true,
 		DoLimitedCrafting:   false,
@@ -108,10 +140,10 @@ func (service *Service) Begin(connection *network.Connection) {
 			DimensionTypeID:  overworldDimensionTypeID,
 			DimensionName:    overworldDimensionName,
 			HashedSeed:       0,
-			Gamemode:         playclient.GamemodeCreative,
+			Gamemode:         spawn.Gamemode,
 			PreviousGamemode: playclient.PreviousGamemodeNone,
 			IsDebug:          false,
-			IsFlat:           true,
+			IsFlat:           spawn.IsFlat,
 			LastDeath:        nil,
 			PortalCooldown:   0,
 		},
@@ -119,23 +151,28 @@ func (service *Service) Begin(connection *network.Connection) {
 	}
 	sendPacket(connection, &loginPacket)
 
-	spawn := playclient.SetDefaultSpawnPosition{
-		Location: codec.Position{X: 0, Y: 64, Z: 0},
+	spawnBlockX := int32(math.Floor(spawn.X))
+	spawnBlockZ := int32(math.Floor(spawn.Z))
+	spawnChunkX := spawnBlockX >> 4
+	spawnChunkZ := spawnBlockZ >> 4
+
+	spawnPos := playclient.SetDefaultSpawnPosition{
+		Location: codec.Position{X: spawnBlockX, Y: int32(spawn.Y), Z: spawnBlockZ},
 		Angle:    0,
 	}
-	sendPacket(connection, &spawn)
+	sendPacket(connection, &spawnPos)
 
-	viewPosition := playclient.UpdateViewPosition{ChunkX: 0, ChunkZ: 0}
+	viewPosition := playclient.UpdateViewPosition{ChunkX: spawnChunkX, ChunkZ: spawnChunkZ}
 	sendPacket(connection, &viewPosition)
 
 	batchStart := playclient.ChunkBatchStart{}
 	sendPacket(connection, &batchStart)
 
 	chunkCount := int32(0)
-	for cx := -spawnAreaRadiusInChunks; cx <= spawnAreaRadiusInChunks; cx++ {
-		for cz := -spawnAreaRadiusInChunks; cz <= spawnAreaRadiusInChunks; cz++ {
-			chunk := service.chunkProvider(cx, cz)
-			sendPacket(connection, &chunk)
+	for cx := spawnChunkX - spawn.ChunkRadius; cx <= spawnChunkX+spawn.ChunkRadius; cx++ {
+		for cz := spawnChunkZ - spawn.ChunkRadius; cz <= spawnChunkZ+spawn.ChunkRadius; cz++ {
+			mapChunk := service.chunkProvider(cx, cz)
+			sendPacket(connection, &mapChunk)
 			chunkCount++
 		}
 	}
@@ -144,9 +181,9 @@ func (service *Service) Begin(connection *network.Connection) {
 	sendPacket(connection, &batchFinished)
 
 	teleport := playclient.SyncPlayerPosition{
-		X:          0.5,
-		Y:          80.0,
-		Z:          0.5,
+		X:          spawn.X,
+		Y:          spawn.Y,
+		Z:          spawn.Z,
 		Yaw:        0,
 		Pitch:      0,
 		Flags:      0,

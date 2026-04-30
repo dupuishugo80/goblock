@@ -30,5 +30,8 @@ desktop.ini
 # Go
 vendor/
 
+# Minecraft world saves (test data, not source code)
+/world/
+
 # Claude Code local config (per-user)
 /.claude/settings.local.json
