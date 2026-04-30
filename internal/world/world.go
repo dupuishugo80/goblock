@@ -16,18 +16,25 @@ import (
 	"github.com/dupuishugo80/goblock/internal/world/level"
 )
 
-// World provides read-only access to a vanilla Minecraft world saved
-// in the Anvil format. Region files are opened on demand and cached
-// for the lifetime of the World.
+// World provides access to a vanilla Minecraft world saved in the
+// Anvil format. Region files and parsed chunks are cached for the
+// lifetime of the World. Block mutations are kept in memory only.
 type World struct {
 	worldDir string
 	Level    *level.Level
 
 	regionsMu     sync.Mutex
 	openedRegions map[regionKey]*anvil.RegionFile
+
+	chunksMu     sync.Mutex
+	cachedChunks map[chunkKey]*chunk.Chunk
 }
 
 type regionKey struct {
+	x, z int32
+}
+
+type chunkKey struct {
 	x, z int32
 }
 
@@ -53,13 +60,24 @@ func Open(worldDir string) (*World, error) {
 		worldDir:      worldDir,
 		Level:         levelInfo,
 		openedRegions: make(map[regionKey]*anvil.RegionFile),
+		cachedChunks:  make(map[chunkKey]*chunk.Chunk),
 	}, nil
 }
 
 // GetChunk loads and parses the chunk at the given chunk coordinates.
+// Parsed chunks are cached so subsequent calls return the same object.
 // Returns nil without error if the chunk is not present in the region
 // file.
 func (overworld *World) GetChunk(chunkX, chunkZ int32) (*chunk.Chunk, error) {
+	key := chunkKey{chunkX, chunkZ}
+
+	overworld.chunksMu.Lock()
+	if cached, ok := overworld.cachedChunks[key]; ok {
+		overworld.chunksMu.Unlock()
+		return cached, nil
+	}
+	overworld.chunksMu.Unlock()
+
 	region, err := overworld.getRegion(chunkX>>5, chunkZ>>5)
 	if err != nil {
 		return nil, err
@@ -80,7 +98,52 @@ func (overworld *World) GetChunk(chunkX, chunkZ int32) (*chunk.Chunk, error) {
 	if err != nil {
 		return nil, fmt.Errorf("world: parse chunk [%d, %d]: %w", chunkX, chunkZ, err)
 	}
+
+	overworld.chunksMu.Lock()
+	overworld.cachedChunks[key] = parsed
+	overworld.chunksMu.Unlock()
+
 	return parsed, nil
+}
+
+// SetBlock changes the block at the given world coordinates. The chunk
+// is loaded and cached if not already present. The isAir predicate is
+// used to maintain the section's non-air block count.
+func (overworld *World) SetBlock(blockX, blockY, blockZ int, stateID int32, isAir func(int32) bool) error {
+	chunkX := int32(blockX) >> 4
+	chunkZ := int32(blockZ) >> 4
+	loadedChunk, err := overworld.GetChunk(chunkX, chunkZ)
+	if err != nil {
+		return fmt.Errorf("world: SetBlock load chunk: %w", err)
+	}
+	if loadedChunk == nil {
+		return fmt.Errorf("world: SetBlock chunk [%d, %d] not present", chunkX, chunkZ)
+	}
+
+	overworld.chunksMu.Lock()
+	loadedChunk.SetBlock(blockX, blockY, blockZ, stateID, isAir)
+	overworld.chunksMu.Unlock()
+
+	return nil
+}
+
+// GetBlock returns the block state ID at the given world coordinates.
+func (overworld *World) GetBlock(blockX, blockY, blockZ int) (int32, error) {
+	chunkX := int32(blockX) >> 4
+	chunkZ := int32(blockZ) >> 4
+	loadedChunk, err := overworld.GetChunk(chunkX, chunkZ)
+	if err != nil {
+		return 0, fmt.Errorf("world: GetBlock load chunk: %w", err)
+	}
+	if loadedChunk == nil {
+		return 0, nil
+	}
+
+	overworld.chunksMu.Lock()
+	stateID := loadedChunk.GetBlock(blockX, blockY, blockZ)
+	overworld.chunksMu.Unlock()
+
+	return stateID, nil
 }
 
 // SurfaceY returns the Y coordinate where a player should stand at the

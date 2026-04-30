@@ -26,6 +26,8 @@ const (
 	overworldDimensionName     = "minecraft:overworld"
 	initialTeleportID          = int32(1)
 	startWaitingForChunksEvent = uint8(13)
+	hotbarSize = 9
+	hotbarSlotOffset = int16(36) // player inventory slots 36–44 = hotbar
 )
 
 // SpawnConfig controls how the player enters the world.
@@ -56,6 +58,13 @@ func DefaultSpawnConfig() SpawnConfig {
 // Pass server.EmptyAirChunk for the void-spawn baseline.
 type ChunkProvider func(chunkX, chunkZ int32) playclient.MapChunk
 
+// BlockAccess provides read/write access to world blocks. The isAir
+// callback on SetBlock is used to maintain per-section non-air counts.
+type BlockAccess interface {
+	SetBlock(blockX, blockY, blockZ int, stateID int32, isAir func(int32) bool) error
+	GetBlock(blockX, blockY, blockZ int) (int32, error)
+}
+
 // KeepAliveDisabled is the sentinel passed to New as keepAliveInterval
 // to skip the keep-alive ticker entirely. Useful for unit tests that
 // don't want background traffic on the connection.
@@ -65,30 +74,44 @@ const KeepAliveDisabled = time.Duration(0)
 // in a map keyed by the connection pointer.
 type Service struct {
 	chunkProvider     ChunkProvider
+	blockAccess       BlockAccess
 	spawnConfig       SpawnConfig
 	keepAliveInterval time.Duration
 	keepAliveTimeout  time.Duration
 
 	mu      sync.Mutex
-	pending map[*network.Connection]*pendingPlay
+	players map[*network.Connection]*playerState
 }
 
-type pendingPlay struct {
+type playerState struct {
 	teleportID    int32
 	teleportAcked bool
 	keepAlive     *server.KeepAliveTracker
+	gamemode      playclient.Gamemode
+	heldSlot      int16
+	hotbar        [9]hotbarItem
+	slotStateID   int32
+}
+
+type hotbarItem struct {
+	itemID int32
+	count  int32
+	blockState int32
 }
 
 // New builds a Service. chunkProvider yields the per-chunk MapChunk
 // packet (use server.EmptyAirChunk for the bare void-spawn fixture).
-// Pass KeepAliveDisabled as keepAliveInterval to skip the ticker.
-func New(chunkProvider ChunkProvider, keepAliveInterval, keepAliveTimeout time.Duration) *Service {
+// blockAccess may be nil if no world is loaded (block interactions
+// become no-ops). Pass KeepAliveDisabled as keepAliveInterval to skip
+// the ticker.
+func New(chunkProvider ChunkProvider, blockAccess BlockAccess, keepAliveInterval, keepAliveTimeout time.Duration) *Service {
 	return &Service{
 		chunkProvider:     chunkProvider,
+		blockAccess:       blockAccess,
 		spawnConfig:       DefaultSpawnConfig(),
 		keepAliveInterval: keepAliveInterval,
 		keepAliveTimeout:  keepAliveTimeout,
-		pending:           map[*network.Connection]*pendingPlay{},
+		players:           map[*network.Connection]*playerState{},
 	}
 }
 
@@ -112,7 +135,9 @@ func (service *Service) Register(goblockServer *server.Server) {
 	goblockServer.RegisterHandler(network.StatePlay, (&playserver.Flying{}).PacketID(), service.handleNoOp)
 	goblockServer.RegisterHandler(network.StatePlay, (&playserver.ChunkBatchReceived{}).PacketID(), service.handleNoOp)
 	goblockServer.RegisterHandler(network.StatePlay, (&playserver.ConfigurationAcknowledged{}).PacketID(), service.handleNoOp)
-	goblockServer.RegisterHandler(network.StatePlay, (&playserver.HeldItemSlot{}).PacketID(), service.handleNoOp)
+	goblockServer.RegisterHandler(network.StatePlay, (&playserver.PlayerAction{}).PacketID(), service.handlePlayerAction)
+	goblockServer.RegisterHandler(network.StatePlay, (&playserver.UseItemOn{}).PacketID(), service.handleUseItemOn)
+	goblockServer.RegisterHandler(network.StatePlay, (&playserver.HeldItemSlot{}).PacketID(), service.handleHeldItemSlot)
 	goblockServer.RegisterHandler(network.StatePlay, (&playserver.ClientCommand{}).PacketID(), service.handleNoOp)
 }
 
@@ -122,8 +147,11 @@ func (service *Service) Register(goblockServer *server.Server) {
 // write channel.
 func (service *Service) Begin(connection *network.Connection) {
 	spawn := service.spawnConfig
-	pending := &pendingPlay{teleportID: initialTeleportID}
-	service.setPending(connection, pending)
+	player := &playerState{
+		teleportID: initialTeleportID,
+		gamemode:   spawn.Gamemode,
+	}
+	service.setPlayer(connection, player)
 	go service.watchForCleanup(connection)
 
 	loginPacket := playclient.Login{
@@ -195,7 +223,7 @@ func (service *Service) Begin(connection *network.Connection) {
 	sendPacket(connection, &gameEvent)
 
 	if service.keepAliveInterval > 0 {
-		pending.keepAlive = service.startKeepAlive(connection)
+		player.keepAlive = service.startKeepAlive(connection)
 	}
 	connection.Logger().Info("play entry sequence queued", "chunks", chunkCount)
 }
@@ -220,7 +248,7 @@ func (service *Service) handleTeleportConfirm(connection *network.Connection, bo
 	if err := packet.Decode(codec.NewReader(body)); err != nil {
 		return fmt.Errorf("play: decode TeleportConfirm: %w", err)
 	}
-	pending, ok := service.getPending(connection)
+	pending, ok := service.getPlayer(connection)
 	if !ok {
 		return fmt.Errorf("play: TeleportConfirm without prior Begin")
 	}
@@ -237,7 +265,7 @@ func (service *Service) handleKeepAlive(connection *network.Connection, body []b
 	if err := packet.Decode(codec.NewReader(body)); err != nil {
 		return fmt.Errorf("play: decode KeepAlive: %w", err)
 	}
-	pending, ok := service.getPending(connection)
+	pending, ok := service.getPlayer(connection)
 	if !ok || pending.keepAlive == nil {
 		connection.Logger().Debug("keep-alive ack ignored (no tracker)", "id", packet.KeepAliveId)
 		return nil
@@ -257,6 +285,22 @@ func (service *Service) handleCustomPayload(connection *network.Connection, body
 	return nil
 }
 
+func (service *Service) handleHeldItemSlot(connection *network.Connection, body []byte) error {
+	var packet playserver.HeldItemSlot
+	if err := packet.Decode(codec.NewReader(body)); err != nil {
+		return fmt.Errorf("play: decode HeldItemSlot: %w", err)
+	}
+	if packet.SlotId < 0 || packet.SlotId >= int16(hotbarSize) {
+		return nil
+	}
+	player, ok := service.getPlayer(connection)
+	if !ok {
+		return nil
+	}
+	player.heldSlot = packet.SlotId
+	return nil
+}
+
 func (service *Service) handleClientInformation(connection *network.Connection, _ []byte) error {
 	connection.Logger().Debug("play: client information received")
 	return nil
@@ -266,23 +310,33 @@ func (service *Service) handleNoOp(_ *network.Connection, _ []byte) error {
 	return nil
 }
 
-func (service *Service) setPending(connection *network.Connection, pending *pendingPlay) {
+func (service *Service) setPlayer(connection *network.Connection, player *playerState) {
 	service.mu.Lock()
-	service.pending[connection] = pending
+	service.players[connection] = player
 	service.mu.Unlock()
 }
 
-func (service *Service) getPending(connection *network.Connection) (*pendingPlay, bool) {
+func (service *Service) getPlayer(connection *network.Connection) (*playerState, bool) {
 	service.mu.Lock()
 	defer service.mu.Unlock()
-	pending, ok := service.pending[connection]
-	return pending, ok
+	player, ok := service.players[connection]
+	return player, ok
 }
 
-func (service *Service) deletePending(connection *network.Connection) {
+func (service *Service) deletePlayer(connection *network.Connection) {
 	service.mu.Lock()
-	delete(service.pending, connection)
+	delete(service.players, connection)
 	service.mu.Unlock()
+}
+
+func (service *Service) broadcastPacket(packet packetEncoder, exclude *network.Connection) {
+	service.mu.Lock()
+	defer service.mu.Unlock()
+	for conn := range service.players {
+		if conn != exclude {
+			sendPacket(conn, packet)
+		}
+	}
 }
 
 // watchForCleanup blocks on the connection lifetime and removes the
@@ -290,7 +344,7 @@ func (service *Service) deletePending(connection *network.Connection) {
 // connection.Context() per CLAUDE.md goroutine rules.
 func (service *Service) watchForCleanup(connection *network.Connection) {
 	<-connection.Context().Done()
-	service.deletePending(connection)
+	service.deletePlayer(connection)
 }
 
 type packetEncoder interface {

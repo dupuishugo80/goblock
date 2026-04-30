@@ -62,10 +62,10 @@ func main() {
 	}
 	authClient := auth.NewMojangAuthClient()
 
-	chunkProvider, spawnConfig, worldCleanup := loadWorld()
+	chunkProvider, blockAccess, spawnConfig, worldCleanup := loadWorld()
 	defer worldCleanup()
 
-	playService := play.New(chunkProvider, server.DefaultKeepAliveInterval, server.DefaultKeepAliveTimeout)
+	playService := play.New(chunkProvider, blockAccess, server.DefaultKeepAliveInterval, server.DefaultKeepAliveTimeout)
 	playService.SetSpawnConfig(spawnConfig)
 	configurationService := configuration.New(config.Brand, playService.Begin)
 	loginService := login.New(keyPair, authClient, compressionThreshold, configurationService.Begin)
@@ -101,7 +101,7 @@ func main() {
 	slog.Info("goodbye")
 }
 
-func loadWorld() (play.ChunkProvider, play.SpawnConfig, func()) {
+func loadWorld() (play.ChunkProvider, play.BlockAccess, play.SpawnConfig, func()) {
 	worldDir := os.Getenv("GOBLOCK_WORLD")
 	if worldDir == "" {
 		worldDir = "world"
@@ -110,7 +110,7 @@ func loadWorld() (play.ChunkProvider, play.SpawnConfig, func()) {
 	overworld, err := world.Open(worldDir)
 	if err != nil {
 		slog.Warn("no world loaded, using void spawn", "dir", worldDir, "err", err)
-		return server.EmptyAirChunk, play.DefaultSpawnConfig(), func() {}
+		return server.EmptyAirChunk, nil, play.DefaultSpawnConfig(), func() {}
 	}
 
 	chunkProvider := func(chunkX, chunkZ int32) playclient.MapChunk {
@@ -146,5 +146,5 @@ func loadWorld() (play.ChunkProvider, play.SpawnConfig, func()) {
 		IsHardcore:         overworld.Level.Hardcore,
 	}
 
-	return chunkProvider, spawnConfig, overworld.Close
+	return chunkProvider, overworld, spawnConfig, overworld.Close
 }

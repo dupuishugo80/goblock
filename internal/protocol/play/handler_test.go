@@ -19,7 +19,7 @@ import (
 )
 
 func TestPlayBeginEmitsEntrySequence(t *testing.T) {
-	playService := play.New(server.EmptyAirChunk, play.KeepAliveDisabled, 0)
+	playService := play.New(server.EmptyAirChunk, nil, play.KeepAliveDisabled, 0)
 
 	goblockServer, cleanup := startPlayTestServer(t, playService)
 	defer cleanup()

@@ -3,6 +3,7 @@ package block
 import (
 	"sort"
 	"strings"
+	"sync"
 )
 
 // StateFromProperties returns the global state ID for a block name
@@ -17,6 +18,42 @@ func StateFromProperties(blockName string, properties map[string]string) (int32,
 func DefaultState(blockName string) (int32, bool) {
 	stateID, found := defaultStateByName[blockName]
 	return stateID, found
+}
+
+var (
+	airStateSet     map[int32]bool
+	airStateSetOnce sync.Once
+
+	blockNameFromState     map[int32]string
+	blockNameFromStateOnce sync.Once
+)
+
+// IsAir returns true if stateID is minecraft:air, cave_air, or void_air.
+func IsAir(stateID int32) bool {
+	airStateSetOnce.Do(func() {
+		airStateSet = make(map[int32]bool, 3)
+		for _, name := range []string{"minecraft:air", "minecraft:cave_air", "minecraft:void_air"} {
+			if id, found := DefaultState(name); found {
+				airStateSet[id] = true
+			}
+		}
+	})
+	return airStateSet[stateID]
+}
+
+// BlockNameFromState returns the block name (e.g. "minecraft:stone")
+// for a global block state ID. The reverse map is built lazily from
+// the generated stateByKey table.
+func BlockNameFromState(stateID int32) (string, bool) {
+	blockNameFromStateOnce.Do(func() {
+		blockNameFromState = make(map[int32]string, len(stateByKey))
+		for key, sid := range stateByKey {
+			name, _, _ := strings.Cut(key, "|")
+			blockNameFromState[sid] = name
+		}
+	})
+	name, ok := blockNameFromState[stateID]
+	return name, ok
 }
 
 func canonicalKey(blockName string, properties map[string]string) string {
